@@ -1,19 +1,25 @@
 <#
 .SYNOPSIS
-    Installs SkyproVHID (UMDF2 Virtual HID Driver) using a locally trusted self-signed certificate.
-    No EV certificate, no testsigning mode, and no reboot required on x64 Windows.
-.PARAMETER DriverDir
-    Directory containing SkyproVHID.inf, SkyproVHID.dll, and optionally SkyproVHID.cat.
+    Installs SkyproVHID (UMDF2 Virtual HID Driver) on x64 Windows.
+    If the driver package is already catalog-signed (CI build), trusts its embedded certificate
+    without altering DLL/CAT hashes. Otherwise signs locally using a self-signed certificate.
 #>
 [CmdletBinding()]
 param(
-    [string]$DriverDir = "$PSScriptRoot\..\build\driver\Release"
+    [string]$DriverDir = "$PSScriptRoot\..\driver",
+    [string]$LogFile = ""
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-# Require Administrator
+function Write-Log([string]$msg) {
+    Write-Host $msg
+    if ($LogFile) {
+        Add-Content -Path $LogFile -Value $msg -Encoding UTF8
+    }
+}
+
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal($identity)
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -23,67 +29,73 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 $DriverDir = (Resolve-Path $DriverDir).Path
 $InfPath = Join-Path $DriverDir "SkyproVHID.inf"
 $DllPath = Join-Path $DriverDir "SkyproVHID.dll"
-$CatPath = Join-Path $DriverDir "SkyproVHID.cat"
+$CatPath = Join-Path $DriverDir "skyprovhid.cat"
+if (-not (Test-Path $CatPath)) {
+    $CatPath = Join-Path $DriverDir "SkyproVHID.cat"
+}
 
 if (-not (Test-Path $InfPath) -or -not (Test-Path $DllPath)) {
-    Write-Error "Missing SkyproVHID.inf or SkyproVHID.dll in: $DriverDir. Build SkyproVHID.vcxproj first with WDK."
+    Write-Error "Missing SkyproVHID.inf or SkyproVHID.dll in: $DriverDir."
 }
 
-$CertSubject = "CN=SkyproWin Local Virtual HID Driver"
-Write-Host "[1/5] Preparing local code-signing certificate..."
-$cert = Get-ChildItem Cert:\LocalMachine\My | Where-Object { $_.Subject -eq $CertSubject } | Select-Object -First 1
-if (-not $cert) {
-    $cert = New-SelfSignedCertificate `
-        -Type CodeSigningCert `
-        -Subject $CertSubject `
-        -KeyAlgorithm RSA `
-        -KeyLength 2048 `
-        -HashAlgorithm SHA256 `
-        -CertStoreLocation "Cert:\LocalMachine\My" `
-        -NotAfter (Get-Date).AddYears(10)
+Write-Log "[1/4] Checking driver package signature & trusting certificate..."
+$catSig = if (Test-Path $CatPath) { Get-AuthenticodeSignature -FilePath $CatPath } else { $null }
+$dllSig = Get-AuthenticodeSignature -FilePath $DllPath
+$certToTrust = $null
+
+if ($catSig -and $catSig.SignerCertificate -and $dllSig -and $dllSig.SignerCertificate) {
+    Write-Log "  Using existing pre-signed catalog certificate: $($catSig.SignerCertificate.Subject) ($($catSig.SignerCertificate.Thumbprint))"
+    $certToTrust = $catSig.SignerCertificate
+} else {
+    $CertSubject = "CN=SkyproWin Local Virtual HID Driver"
+    $cert = Get-ChildItem Cert:\LocalMachine\My | Where-Object { $_.Subject -eq $CertSubject } | Select-Object -First 1
+    if (-not $cert) {
+        $cert = New-SelfSignedCertificate `
+            -Type CodeSigningCert `
+            -Subject $CertSubject `
+            -KeyAlgorithm RSA `
+            -KeyLength 2048 `
+            -HashAlgorithm SHA256 `
+            -CertStoreLocation "Cert:\LocalMachine\My" `
+            -NotAfter (Get-Date).AddYears(10)
+    }
+    Set-AuthenticodeSignature -FilePath $DllPath -Certificate $cert -HashAlgorithm SHA256 | Out-Null
+    $wdkBin = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Directory -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending |
+        ForEach-Object { Join-Path $_.FullName "x64" } |
+        Where-Object { Test-Path (Join-Path $_ "signtool.exe") } |
+        Select-Object -First 1
+    if ((Test-Path $CatPath) -and $wdkBin) {
+        & (Join-Path $wdkBin "signtool.exe") sign /fd SHA256 /sha1 $cert.Thumbprint "$CatPath" | Out-Null
+    }
+    $certToTrust = $cert
 }
 
-$cerTmp = Join-Path $env:TEMP "SkyproVHID_Local.cer"
-Export-Certificate -Cert $cert -FilePath $cerTmp -Force | Out-Null
+$cerTmp = Join-Path $env:TEMP "SkyproVHID_Trust.cer"
+[System.IO.File]::WriteAllBytes($cerTmp, $certToTrust.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
 Import-Certificate -FilePath $cerTmp -CertStoreLocation "Cert:\LocalMachine\Root" | Out-Null
 Import-Certificate -FilePath $cerTmp -CertStoreLocation "Cert:\LocalMachine\TrustedPublisher" | Out-Null
 Remove-Item $cerTmp -Force -ErrorAction SilentlyContinue
 
-Write-Host "[2/5] Locating WDK signtool / inf2cat (if catalog missing or unsigned)..."
-$wdkBin = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Directory -ErrorAction SilentlyContinue |
-    Sort-Object Name -Descending |
-    ForEach-Object { Join-Path $_.FullName "x64" } |
-    Where-Object { Test-Path (Join-Path $_ "signtool.exe") } |
-    Select-Object -First 1
+# Record thumbprint so uninstall_vhid.ps1 can cleanly remove the exact certificate
+New-Item -Path "HKLM:\SOFTWARE\SkyproWin" -Force | Out-Null
+Set-ItemProperty -Path "HKLM:\SOFTWARE\SkyproWin" -Name "InstalledCertThumbprint" -Value $certToTrust.Thumbprint
 
-if (-not (Test-Path $CatPath)) {
-    $inf2cat = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "inf2cat.exe" -ErrorAction SilentlyContinue |
-        Select-Object -First 1 -ExpandProperty FullName
-    if ($inf2cat) {
-        & $inf2cat /driver:"$DriverDir" /os:10_X64,Server10_X64 | Out-Null
-    } else {
-        Write-Warning "SkyproVHID.cat not found and inf2cat.exe not located. Build via Visual Studio WDK so .cat is generated."
-    }
-}
+$verifyCat = if (Test-Path $CatPath) { (Get-AuthenticodeSignature -FilePath $CatPath).Status } else { "Missing" }
+$verifyDll = (Get-AuthenticodeSignature -FilePath $DllPath).Status
+Write-Log "  Signature status -> DLL: $verifyDll | CAT: $verifyCat"
 
-Write-Host "[3/5] Signing UMDF2 driver payload..."
-Set-AuthenticodeSignature -FilePath $DllPath -Certificate $cert -HashAlgorithm SHA256 | Out-Null
-if (Test-Path $CatPath) {
-    if ($wdkBin) {
-        & (Join-Path $wdkBin "signtool.exe") sign /fd SHA256 /sha1 $cert.Thumbprint "$CatPath" | Out-Null
-    } else {
-        Set-AuthenticodeSignature -FilePath $CatPath -Certificate $cert -HashAlgorithm SHA256 | Out-Null
-    }
-}
+Write-Log "[2/4] Staging INF into Windows DriverStore..."
+$pnpStage = pnputil /add-driver "$InfPath" /install 2>&1 | Out-String
+Write-Log $pnpStage.Trim()
 
-Write-Host "[4/5] Creating Root\SkyproVHID software device node (no devcon.exe needed)..."
+Write-Log "[3/4] Ensuring Root\SkyproVHID software device node..."
 $PnpHelperCode = @"
 using System;
 using System.Runtime.InteropServices;
 
 public static class SkyproPnpHelper {
     private static readonly Guid GUID_DEVCLASS_SYSTEM = new Guid("4d36e97d-e325-11ce-bfc1-08002be10318");
-    private const int DIGCF_ALLCLASSES = 0x00000004;
     private const uint DICD_GENERATE_ID = 0x00000001;
     private const uint SPDRP_HARDWAREID = 0x00000001;
     private const uint DIF_REGISTERDEVICE = 0x00000019;
@@ -132,7 +144,6 @@ public static class SkyproPnpHelper {
             SP_DEVINFO_DATA devData = new SP_DEVINFO_DATA();
             devData.cbSize = (uint)Marshal.SizeOf(typeof(SP_DEVINFO_DATA));
 
-            // Create Root\SkyproVHID if not already created
             if (SetupDiCreateDeviceInfo(devInfo, "SkyproVHID", ref cls, "SkyproWin Virtual HID Controller", IntPtr.Zero, DICD_GENERATE_ID, ref devData)) {
                 byte[] hwIdBytes = System.Text.Encoding.Unicode.GetBytes(hwId + "\0\0");
                 if (!SetupDiSetDeviceRegistryProperty(devInfo, ref devData, SPDRP_HARDWAREID, hwIdBytes, (uint)hwIdBytes.Length))
@@ -151,20 +162,21 @@ public static class SkyproPnpHelper {
 
 Add-Type -TypeDefinition $PnpHelperCode -Language CSharp
 
-# Ensure INF is staged in DriverStore first
-pnputil /add-driver "$InfPath" /install | Out-Host
-
 $existing = Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -contains "Root\SkyproVHID" }
 $reboot = $false
 if ($existing) {
-    Write-Host "  Existing Root\SkyproVHID device found ($($existing.InstanceId)); updating driver..."
+    Write-Log "  Existing Root\SkyproVHID device found ($($existing.InstanceId)); rescanning..."
     pnputil /scan-devices | Out-Null
 } else {
     $ok = [SkyproPnpHelper]::EnsureDeviceAndInstall("Root\SkyproVHID", $InfPath, [ref]$reboot)
     if (-not $ok) {
         $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        Write-Log "ERROR: UpdateDriverForPlugAndPlayDevices failed with Win32 error $err"
         Write-Error "UpdateDriverForPlugAndPlayDevices failed with Win32 error $err"
     }
 }
 
-Write-Host "[5/5] Done! Root\SkyproVHID installed (rebootRequired=$reboot)."
+Write-Log "[4/4] Verifying PnP device state..."
+$devAfter = Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -contains "Root\SkyproVHID" } | Select-Object Status,Class,FriendlyName,InstanceId
+$devAfter | Format-Table -AutoSize | Out-String | Write-Log
+Write-Log "Done! rebootRequired=$reboot"

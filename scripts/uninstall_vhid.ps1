@@ -35,9 +35,16 @@ foreach ($line in $pnpOut) {
 }
 
 Write-Host "[3/3] Removing local self-signed certificates..."
+$thumb = $null
+if (Test-Path "HKLM:\SOFTWARE\SkyproWin") {
+    $thumb = (Get-ItemProperty -Path "HKLM:\SOFTWARE\SkyproWin" -Name "InstalledCertThumbprint" -ErrorAction SilentlyContinue).InstalledCertThumbprint
+    Remove-Item -Path "HKLM:\SOFTWARE\SkyproWin" -Recurse -Force -ErrorAction SilentlyContinue
+}
 $CertSubject = "CN=SkyproWin Local Virtual HID Driver"
 foreach ($store in @("Cert:\LocalMachine\My", "Cert:\LocalMachine\Root", "Cert:\LocalMachine\TrustedPublisher")) {
-    Get-ChildItem $store | Where-Object { $_.Subject -eq $CertSubject } | Remove-Item -Force -ErrorAction SilentlyContinue
+    Get-ChildItem $store | Where-Object {
+        $_.Subject -eq $CertSubject -or ($thumb -and $_.Thumbprint -eq $thumb)
+    } | Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host "Uninstall complete."
