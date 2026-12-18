@@ -25,11 +25,12 @@ target_link_libraries(SkyproWinCore PRIVATE user32 advapi32 ole32 d3d11 dxgi dwm
 # Full System Tray & 3-Gate Control Panel App
 add_executable(SkyproWinApp WIN32
     src/ui/TrayAppMain.cpp
-    src/ui/SkyproWinApp.manifest
     ${SKYPRO_SHARED_CORE_SOURCES}
 )
 target_include_directories(SkyproWinApp PRIVATE src)
 target_link_libraries(SkyproWinApp PRIVATE user32 shell32 advapi32 ole32 d3d11 dxgi dwmapi)
+target_link_options(SkyproWinApp PRIVATE "/MANIFESTUAC:level='requireAdministrator' uiAccess='false'")
+set_target_properties(SkyproWinApp PROPERTIES VS_DPI_AWARE "PerMonitor")
 
 # Built-in diagnostic & comparison GUI tester
 add_executable(SkyproWinTester WIN32

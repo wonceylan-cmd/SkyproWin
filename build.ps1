@@ -74,11 +74,18 @@ Copy-Item "$Root\scripts\uninstall_vhid.ps1" "$distDir\scripts\" -Force
 Copy-Item "$Root\README.md" $distDir -Force
 
 if (-not $SkipDriver) {
-    $drvOut = Get-ChildItem "$Root\src\driver" -Recurse -Filter "SkyproVHID.dll" |
-        Where-Object { $_.FullName -like "*$Configuration*" } |
+    $drvPkg = Get-ChildItem "$Root\src\driver" -Recurse -Filter "SkyproVHID.inf" |
+        Where-Object { $_.FullName -like "*$Configuration*\SkyproVHID\SkyproVHID.inf" } |
         Select-Object -First 1
-    if ($drvOut) {
-        Copy-Item (Join-Path $drvOut.DirectoryName "*") "$distDir\driver\" -Recurse -Force
+    if ($drvPkg) {
+        Copy-Item (Join-Path $drvPkg.DirectoryName "*") "$distDir\driver\" -Recurse -Force
+    } else {
+        $drvOut = Get-ChildItem "$Root\src\driver" -Recurse -Filter "SkyproVHID.dll" |
+            Where-Object { $_.FullName -like "*$Configuration*" } |
+            Select-Object -First 1
+        if ($drvOut) {
+            Copy-Item (Join-Path $drvOut.DirectoryName "*") "$distDir\driver\" -Recurse -Force
+        }
     }
 }
 
