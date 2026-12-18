@@ -1,0 +1,113 @@
+;
+; SkyproVHID.inf — UMDF2 Virtual HID Driver (Upper Filter over Microsoft VHF)
+;
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+CatalogFile = SkyproVHID.cat
+DriverVer   = 12/18/2026,1.0.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard, NT$ARCH$.10.0...19041, NT$ARCH$.10.0...22000
+
+[Standard.NT$ARCH$.10.0...19041]
+%DeviceName% = SkyproVHID_Win10, Root\SkyproVHID
+
+[Standard.NT$ARCH$.10.0...22000]
+%DeviceName% = SkyproVHID_Win11, Root\SkyproVHID
+
+[SourceDisksFiles]
+SkyproVHID.dll = 1
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[DestinationDirs]
+UMDriverCopy = 13
+
+; =================== Windows 11+ ===================================
+
+[SkyproVHID_Win11.NT]
+CopyFiles = UMDriverCopy
+Include = wudfrd.inf
+Include = hidvhf.inf
+Needs = WUDFRD_UpperFilter.NT
+Needs = vhfservice.NT
+
+[SkyproVHID_Win11.NT.HW]
+Include = wudfrd.inf
+Include = hidvhf.inf
+Needs = WUDFRD_UpperFilter.NT.HW
+Needs = vhfservice.NT.HW
+AddReg = SkyproVHID_AddReg
+
+[SkyproVHID_Win11.NT.Services]
+Include = wudfrd.inf
+Include = hidvhf.inf
+Needs = WUDFRD_UpperFilter.NT.Services
+Needs = vhfservice.NT.Services
+
+[SkyproVHID_Win11.NT.Filters]
+Include = wudfrd.inf
+Needs = WUDFRD_UpperFilter.NT.Filters
+
+[SkyproVHID_Win11.NT.Wdf]
+UmdfService = SkyproVHID,SkyproVHID_Install
+UmdfServiceOrder = SkyproVHID
+
+; =================== Windows 10 ====================================
+
+[SkyproVHID_Win10.NT]
+CopyFiles = UMDriverCopy
+Include = hidvhf.inf
+Needs = vhfservice.NT
+
+[SkyproVHID_Win10.NT.HW]
+Include = hidvhf.inf
+Needs = vhfservice.NT.HW
+AddReg = SkyproVHID_AddReg
+
+[SkyproVHID_Win10.NT.Services]
+Include = hidvhf.inf
+Needs = vhfservice.NT.Services
+AddService = WUDFRd,0x1f8,WUDFRD_ServiceInstall
+
+[SkyproVHID_Win10.NT.Filters]
+AddFilter = WUDFRd,,WUDFRD_UpperFilterPosition
+
+[SkyproVHID_Win10.NT.Wdf]
+UmdfService = SkyproVHID,SkyproVHID_Install
+UmdfServiceOrder = SkyproVHID
+
+[WUDFRD_UpperFilterPosition]
+FilterPosition = Upper
+
+[WUDFRD_ServiceInstall]
+DisplayName = %WudfRdDisplayName%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %12%\WUDFRd.sys
+
+; =================== Generic =======================================
+
+[SkyproVHID_Install]
+UmdfLibraryVersion = $UMDFVERSION$
+ServiceBinary = %13%\SkyproVHID.dll
+
+[SkyproVHID_AddReg]
+; Restrict device handle access to Administrators, SYSTEM, and UMDF host
+HKR,,Security,,"D:P(A;;GA;;;BA)(A;;GA;;;SY)(A;;GA;;;UD)"
+
+[UMDriverCopy]
+SkyproVHID.dll
+
+[Strings]
+ManufacturerName = "SkyproWin Project"
+DiskName         = "SkyproWin Virtual HID Driver Disk"
+DeviceName       = "SkyproWin Virtual HID Controller"
+WudfRdDisplayName = "Windows Driver Foundation - User-mode Driver Framework Reflector"
