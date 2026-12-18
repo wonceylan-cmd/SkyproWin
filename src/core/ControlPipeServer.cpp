@@ -1,8 +1,34 @@
 #include "ControlPipeServer.h"
+#include "HidRelay.h"
 #include <objbase.h>
 #include <sddl.h>
 #include <cstdio>
 #include <sstream>
+#include <vector>
+
+static std::wstring BuildCurrentUserPipeSddl() {
+    std::wstring sddl = L"D:(A;;GA;;;SY)(A;;GA;;;BA)";
+    HANDLE token = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        DWORD needed = 0;
+        GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
+        if (needed > 0) {
+            std::vector<BYTE> buf(needed);
+            if (GetTokenInformation(token, TokenUser, buf.data(), needed, &needed)) {
+                auto* tu = reinterpret_cast<TOKEN_USER*>(buf.data());
+                LPWSTR sidStr = nullptr;
+                if (ConvertSidToStringSidW(tu->User.Sid, &sidStr) && sidStr) {
+                    sddl += L"(A;;GA;;;";
+                    sddl += sidStr;
+                    sddl += L")";
+                    LocalFree(sidStr);
+                }
+            }
+        }
+        CloseHandle(token);
+    }
+    return sddl;
+}
 
 static std::wstring GenerateRandomPipePath() {
     GUID guid{};
@@ -191,6 +217,56 @@ std::string ControlPipeServer::HandleCommand(const std::string& line) {
         return "{\"ok\":true}\n";
     }
 
+    // Direct kernel Virtual HID forwarding over user-scoped ControlPipe (for non-elevated MCP clients)
+    if (cmd == "hid_abs") {
+        if (!vhidOk) {
+            return "{\"ok\":false,\"error\":\"vhid_not_ready\"}\n";
+        }
+        int x = atoi(ExtractJsonField(line, "x").c_str());
+        int y = atoi(ExtractJsonField(line, "y").c_str());
+        int buttons = atoi(ExtractJsonField(line, "buttons").c_str());
+        int wheel = atoi(ExtractJsonField(line, "wheel").c_str());
+        int pan = atoi(ExtractJsonField(line, "pan").c_str());
+        const int vLeft   = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const int vTop    = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const int vWidth  = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        const int vHeight = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        HidAbsCoord c = SkyproPixelToHidAbs(x, y, vLeft, vTop, vWidth, vHeight);
+        SKYPRO_HID_ABS_MOUSE_REPORT rep{};
+        rep.reportId = SKYPRO_REPORT_ID_ABS_MOUSE;
+        rep.buttons = static_cast<uint8_t>(buttons & 0x1F);
+        rep.x = c.x;
+        rep.y = c.y;
+        rep.wheel = static_cast<int8_t>(wheel < -127 ? -127 : (wheel > 127 ? 127 : wheel));
+        rep.pan   = static_cast<int8_t>(pan < -127 ? -127 : (pan > 127 ? 127 : pan));
+        bool ok = vhid_.SubmitAbsMouse(rep);
+        return ok ? "{\"ok\":true}\n" : "{\"ok\":false,\"error\":\"submit_abs_mouse_failed\"}\n";
+    }
+
+    if (cmd == "hid_key") {
+        if (!vhidOk) {
+            return "{\"ok\":false,\"error\":\"vhid_not_ready\"}\n";
+        }
+        int mods = atoi(ExtractJsonField(line, "mods").c_str());
+        int k0 = atoi(ExtractJsonField(line, "k0").c_str());
+        int k1 = atoi(ExtractJsonField(line, "k1").c_str());
+        int k2 = atoi(ExtractJsonField(line, "k2").c_str());
+        int k3 = atoi(ExtractJsonField(line, "k3").c_str());
+        int k4 = atoi(ExtractJsonField(line, "k4").c_str());
+        int k5 = atoi(ExtractJsonField(line, "k5").c_str());
+        SKYPRO_HID_KBD_REPORT rep{};
+        rep.reportId = SKYPRO_REPORT_ID_KEYBOARD;
+        rep.modifiers = static_cast<uint8_t>(mods & 0xFF);
+        rep.keys[0] = static_cast<uint8_t>(k0 & 0xFF);
+        rep.keys[1] = static_cast<uint8_t>(k1 & 0xFF);
+        rep.keys[2] = static_cast<uint8_t>(k2 & 0xFF);
+        rep.keys[3] = static_cast<uint8_t>(k3 & 0xFF);
+        rep.keys[4] = static_cast<uint8_t>(k4 & 0xFF);
+        rep.keys[5] = static_cast<uint8_t>(k5 & 0xFF);
+        bool ok = vhid_.SubmitKeyboard(rep);
+        return ok ? "{\"ok\":true}\n" : "{\"ok\":false,\"error\":\"submit_keyboard_failed\"}\n";
+    }
+
     if (cmd == "synth_click") {
         int x = atoi(ExtractJsonField(line, "x").c_str());
         int y = atoi(ExtractJsonField(line, "y").c_str());
@@ -221,8 +297,9 @@ void ControlPipeServer::ServerLoop() {
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = FALSE;
     PSECURITY_DESCRIPTOR pSD = nullptr;
+    std::wstring sddl = BuildCurrentUserPipeSddl();
     if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;CO)", SDDL_REVISION_1, &pSD, nullptr)) {
+            sddl.c_str(), SDDL_REVISION_1, &pSD, nullptr)) {
         sa.lpSecurityDescriptor = pSD;
     }
 
